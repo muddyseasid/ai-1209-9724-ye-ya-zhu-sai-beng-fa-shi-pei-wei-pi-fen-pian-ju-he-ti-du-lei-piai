@@ -3,6 +3,7 @@
 from .contracts import (
     AuditEntry,
     CommitReceipt,
+    CommittedBatchRecord,
     FrozenBatchRecord,
     IdempotencyConflictError,
     PolicySnapshot,
@@ -15,6 +16,7 @@ from .service import PumpCkptWalService
 __all__ = [
     "AuditEntry",
     "CommitReceipt",
+    "CommittedBatchRecord",
     "FrozenBatchRecord",
     "IdempotencyConflictError",
     "PolicySnapshot",

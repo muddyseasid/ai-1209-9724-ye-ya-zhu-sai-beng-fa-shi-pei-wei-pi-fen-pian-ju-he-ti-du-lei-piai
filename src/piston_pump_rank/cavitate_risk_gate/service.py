@@ -6,6 +6,7 @@ from ..flow_zero_mask.contracts import MaskedBatch, MaskedCandidate
 from ..manifold_tree_red.service import ManifoldTreeRedService
 from ..pump_ckpt_wal.contracts import (
     FrozenBatchError,
+    IdempotencyConflictError,
     PolicySnapshot,
     RollbackReceipt,
     VersionConflictError,
@@ -93,6 +94,7 @@ class CavitateRiskGateService:
         proposal: RankingStepProposal,
         reference_proposal: RankingStepProposal | None = None,
         parity_tol: float = 1e-10,
+        request_digest: str = "",
     ) -> GateDecision:
         active_policy = self._wal.active_policy()
 
@@ -102,6 +104,37 @@ class CavitateRiskGateService:
                 accepted=False,
                 status="REJECTED_FROZEN_BATCH",
                 reason="batch_id was frozen by prior retraction or rollback",
+                policy_version=proposal.policy_version,
+                base_revision=proposal.base_revision,
+                committed_revision=active_policy.revision,
+                quarantined_shards=(),
+                downweighted_shards=(),
+                updated_weights=active_policy.weights,
+                payload_digest=proposal.payload_digest,
+            )
+
+        committed = self._wal.find_committed_batch(masked_batch.batch_id)
+        if committed is not None:
+            if committed.request_digest == request_digest:
+                restored = self._wal.get_revision(committed.new_revision)
+                return GateDecision(
+                    batch_id=masked_batch.batch_id,
+                    accepted=True,
+                    status="IDEMPOTENT_REPLAY",
+                    reason="identical request already committed; replaying recorded receipt without re-applying",
+                    policy_version=committed.policy_version,
+                    base_revision=committed.base_revision,
+                    committed_revision=committed.new_revision,
+                    quarantined_shards=committed.quarantined_shards,
+                    downweighted_shards=committed.downweighted_shards,
+                    updated_weights=restored.weights if restored else active_policy.weights,
+                    payload_digest=committed.payload_digest,
+                )
+            return GateDecision(
+                batch_id=masked_batch.batch_id,
+                accepted=False,
+                status="REJECTED_IDEMPOTENCY_CONFLICT",
+                reason="batch_id already committed with a different canonical request payload",
                 policy_version=proposal.policy_version,
                 base_revision=proposal.base_revision,
                 committed_revision=active_policy.revision,
@@ -187,12 +220,27 @@ class CavitateRiskGateService:
                 new_weights=effective_proposal.updated_weights,
                 quarantined_shards=risk_report.quarantined_shards,
                 downweighted_shards=risk_report.downweighted_shards,
+                request_digest=request_digest,
             )
         except FrozenBatchError as exc:
             return GateDecision(
                 batch_id=masked_batch.batch_id,
                 accepted=False,
                 status="REJECTED_FROZEN_BATCH",
+                reason=str(exc),
+                policy_version=effective_proposal.policy_version,
+                base_revision=effective_proposal.base_revision,
+                committed_revision=active_policy.revision,
+                quarantined_shards=risk_report.quarantined_shards,
+                downweighted_shards=risk_report.downweighted_shards,
+                updated_weights=active_policy.weights,
+                payload_digest=effective_proposal.payload_digest,
+            )
+        except IdempotencyConflictError as exc:
+            return GateDecision(
+                batch_id=masked_batch.batch_id,
+                accepted=False,
+                status="REJECTED_IDEMPOTENCY_CONFLICT",
                 reason=str(exc),
                 policy_version=effective_proposal.policy_version,
                 base_revision=effective_proposal.base_revision,

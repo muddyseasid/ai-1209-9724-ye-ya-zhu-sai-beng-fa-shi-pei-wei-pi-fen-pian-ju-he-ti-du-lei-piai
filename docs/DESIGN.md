@@ -19,6 +19,8 @@
 - `pump_ckpt_wal` 发布当前激活的 `PolicySnapshot`（包含 `policy_version`、`revision`、归一化缩放参数、`cavitation_bar_floor`、衰减与裁剪参数及当前模型权重）。
 - `flow_zero_mask`、`manifold_tree_red` 与 `valve_rank_accum` 绑定同一快照执行前向掩码、树形归约与梯度步骤，并将版本元信息写入 `RankingStepProposal`。
 - `cavitate_risk_gate` 在提交前同时校验 `policy_version`、`base_revision` 与批次冻结表；若在累积期间发生了策略回滚或迟到异常批次撤回，旧版本产出的提议将被拒绝，且被撤回或晚于回滚基线的批次 ID 会被永久登记为冻结状态，禁止重放污染现网权重。
+- 断线重传的幂等性锚定在规范请求摘要 `request_digest` 上，而非梯度提议摘要：同一数据段在账本头部推进后重算会得到不同的提议摘要，但请求摘要保持不变，因此精确重传命中 `IDEMPOTENT_REPLAY` 直接返回首笔回执；只有内容真正变化的同 `batch_id` 提交才判定为幂等冲突。`batch_commits.request_digest` 列由 `_migrate_schema` 为存量库文件在线补齐。
+- 回滚冻结某批时，账本同步为该批曾发出的隔离/降权告警追加 `ALARM_WITHDRAWN` 审计事件（重复回滚不重复撤回），告警随批次失效一并撤回，可通过 `/api/v1/pump/audit` 溯源。
 
 ## 3. 数值稳定与线性扩展原则
 

@@ -59,12 +59,26 @@ class FrozenBatchRecord:
 
 
 @dataclass(frozen=True, slots=True)
+class CommittedBatchRecord:
+    batch_id: str
+    policy_version: str
+    base_revision: int
+    new_revision: int
+    payload_digest: str
+    request_digest: str
+    quarantined_shards: tuple[str, ...]
+    downweighted_shards: tuple[str, ...]
+    created_at_ms: int
+
+
+@dataclass(frozen=True, slots=True)
 class RollbackReceipt:
     restored_revision: int
     restored_policy_version: str
     frozen_batches: tuple[str, ...]
     superseded_revisions: tuple[int, ...]
     weights: tuple[float, ...]
+    withdrawn_alarm_batches: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

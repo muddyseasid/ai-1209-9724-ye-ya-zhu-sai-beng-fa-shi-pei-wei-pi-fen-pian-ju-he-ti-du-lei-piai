@@ -96,6 +96,39 @@ class TestCliHttp(unittest.TestCase):
         self.assertEqual(code2, 409)
         self.assertEqual(res2["status"], "REJECTED_FROZEN_BATCH")
 
+    def test_http_exact_retry_replays_without_double_entry(self) -> None:
+        payload = {"batch_id": "http-batch-retry", "chunk_size": 4, "pad_tail": True, "items": _payload_items(8)}
+        raw = json.dumps(payload).encode("utf-8")
+        code1, res1 = dispatch_request(self.coord, "POST", "/api/v1/pump/batches", raw)
+        self.assertEqual(code1, 200)
+        self.assertEqual(res1["status"], "COMMITTED")
+
+        code2, res2 = dispatch_request(self.coord, "POST", "/api/v1/pump/batches", raw)
+        self.assertEqual(code2, 200)
+        self.assertEqual(res2["status"], "IDEMPOTENT_REPLAY")
+        self.assertEqual(res2["committed_revision"], res1["committed_revision"])
+        self.assertEqual(res2["weights"], res1["weights"])
+        self.assertEqual(res2["request_digest"], res1["request_digest"])
+
+        st_code, state = dispatch_request(self.coord, "GET", "/api/v1/pump/state")
+        self.assertEqual(st_code, 200)
+        self.assertEqual(state["counts"]["commits"], 1)
+        self.assertEqual(state["revision"], res1["committed_revision"])
+
+    def test_http_tampered_retry_same_batch_id_returns_409(self) -> None:
+        payload = {"batch_id": "http-batch-tamper", "items": _payload_items(8)}
+        code1, _ = dispatch_request(self.coord, "POST", "/api/v1/pump/batches", json.dumps(payload).encode("utf-8"))
+        self.assertEqual(code1, 200)
+
+        tampered = {"batch_id": "http-batch-tamper", "items": _payload_items(12)}
+        code2, res2 = dispatch_request(self.coord, "POST", "/api/v1/pump/batches", json.dumps(tampered).encode("utf-8"))
+        self.assertEqual(code2, 409)
+        self.assertEqual(res2["status"], "REJECTED_IDEMPOTENCY_CONFLICT")
+
+        st_code, state = dispatch_request(self.coord, "GET", "/api/v1/pump/state")
+        self.assertEqual(st_code, 200)
+        self.assertEqual(state["counts"]["commits"], 1)
+
     def test_http_invalid_json_returns_400(self) -> None:
         code, body = dispatch_request(self.coord, "POST", "/api/v1/pump/batches", b"{bad-json")
         self.assertEqual(code, 400)

@@ -1,5 +1,6 @@
 """Top-level coordinator wiring the seven hydraulic pump ranking subpackages."""
 
+import hashlib
 import json
 import time
 from dataclasses import asdict
@@ -19,6 +20,40 @@ from .manifold_tree_red.service import ManifoldTreeRedService
 from .pump_ckpt_wal.contracts import PolicySnapshot, WalLedgerError
 from .pump_ckpt_wal.service import PumpCkptWalService
 from .valve_rank_accum.service import ValveRankAccumService
+
+
+def compute_request_digest(
+    *,
+    batch_id: str,
+    window: BatchWindow,
+    expected_policy_version: Any,
+    expected_base_revision: Any,
+    canonical_items: Sequence[Any],
+) -> str:
+    """Deterministic digest of the canonical request, used as the idempotency key.
+
+    Covers the semantic payload (batch id, time window, pinned policy coordinates and every
+    canonically ordered item field). Chunking parameters are excluded on purpose: micro-batch
+    slicing does not change the numerical result, so resending the same data with a different
+    chunk size is the same request and must replay, not conflict.
+    """
+    h = hashlib.sha256()
+    h.update(
+        f"req|{batch_id}|{window.window_start_ms}|{window.window_end_ms}|{window.late_grace_ms}"
+        f"|{expected_policy_version}|{expected_base_revision}".encode("utf-8")
+    )
+    for it in canonical_items:
+        h.update(
+            (
+                "|{}|{}|{}|{}|{}|{:.17g}|{:.17g}|{:.17g}|{:.17g}|{:.17g}|{:.17g}|{:.17g}|{}|{}|{:.17g}".format(
+                    it.req_id, it.manifold_shard, it.pump_series, it.candidate_idx, it.timestamp_ms,
+                    it.displacement_cc, it.pressure_bar, it.flow_lpm, it.swash_deg, it.suction_bar,
+                    it.viscosity_cst, it.relevance_label, int(it.port_compatible), int(it.is_padding),
+                    it.sample_weight,
+                )
+            ).encode("utf-8")
+        )
+    return h.hexdigest()[:24]
 
 
 def load_default_policy(config_path: Path | None = None) -> PolicySnapshot | None:
@@ -119,6 +154,14 @@ class PumpRankCoordinator:
         except (WindowViolationError, KeyError, TypeError, ValueError) as exc:
             return 422, {"error": "validation_error", "detail": str(exc)}
 
+        request_digest = compute_request_digest(
+            batch_id=batch_id,
+            window=window,
+            expected_policy_version=expected_policy_version,
+            expected_base_revision=expected_base_revision,
+            canonical_items=ingested.items,
+        )
+
         active_policy = self.wal.active_policy()
         target_policy = active_policy
         if expected_policy_version is not None or expected_base_revision is not None:
@@ -176,6 +219,7 @@ class PumpRankCoordinator:
         decision: GateDecision = self.gate.verify_and_commit(
             masked_batch=full_masked,
             proposal=proposal,
+            request_digest=request_digest,
         )
         status_code = 200 if decision.accepted else 409
         return status_code, {
@@ -195,6 +239,7 @@ class PumpRankCoordinator:
             "weights": list(decision.updated_weights),
             "mean_loss": round(proposal.mean_loss, 6),
             "payload_digest": decision.payload_digest,
+            "request_digest": request_digest,
         }
 
     def rollback_policy(self, payload: Mapping[str, Any]) -> tuple[int, dict[str, Any]]:
@@ -215,6 +260,7 @@ class PumpRankCoordinator:
                 "restored_policy_version": receipt.restored_policy_version,
                 "frozen_batches": list(receipt.frozen_batches),
                 "superseded_revisions": list(receipt.superseded_revisions),
+                "withdrawn_alarm_batches": list(receipt.withdrawn_alarm_batches),
                 "weights": list(receipt.weights),
             }
         except (WalLedgerError, TypeError, ValueError) as exc:

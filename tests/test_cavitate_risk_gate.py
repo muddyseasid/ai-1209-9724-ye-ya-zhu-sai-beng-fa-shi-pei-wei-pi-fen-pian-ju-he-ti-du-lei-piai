@@ -114,6 +114,62 @@ class TestCavitateRiskGate(unittest.TestCase):
         self.assertFalse(dec_replay.accepted)
         self.assertEqual(dec_replay.status, "REJECTED_FROZEN_BATCH")
 
+    def test_exact_retry_replays_recorded_receipt_without_double_apply(self) -> None:
+        p1 = self.wal.active_policy()
+        items = _shard_items("shard-norm", suction=0.95, pressure=210.0, base_req=1)
+        mb = self.mask.normalize_with_moments(batch_id="b-retry", items=items, policy=p1)
+        prop1 = self.rank.propose_from_masked_batch(mb, p1)
+        dec1 = self.gate.verify_and_commit(masked_batch=mb, proposal=prop1, request_digest="req-1")
+        self.assertTrue(dec1.accepted)
+        self.assertEqual(dec1.status, "COMMITTED")
+
+        # Retry recomputes the proposal against the moved ledger head (new revision/weights).
+        p2 = self.wal.active_policy()
+        mb2 = self.mask.normalize_with_moments(batch_id="b-retry", items=items, policy=p2)
+        prop2 = self.rank.propose_from_masked_batch(mb2, p2)
+        self.assertNotEqual(prop1.payload_digest, prop2.payload_digest)
+        dec2 = self.gate.verify_and_commit(masked_batch=mb2, proposal=prop2, request_digest="req-1")
+        self.assertTrue(dec2.accepted)
+        self.assertEqual(dec2.status, "IDEMPOTENT_REPLAY")
+        self.assertEqual(dec2.committed_revision, dec1.committed_revision)
+        self.assertEqual(dec2.updated_weights, dec1.updated_weights)
+        self.assertEqual(self.wal.summary_counts()["commits"], 1)
+        self.assertEqual(self.wal.active_policy().revision, dec1.committed_revision)
+
+    def test_tampered_retry_same_batch_id_rejected_as_conflict(self) -> None:
+        p1 = self.wal.active_policy()
+        items = _shard_items("shard-norm", suction=0.95, pressure=210.0, base_req=1)
+        mb = self.mask.normalize_with_moments(batch_id="b-tamper", items=items, policy=p1)
+        prop = self.rank.propose_from_masked_batch(mb, p1)
+        dec1 = self.gate.verify_and_commit(masked_batch=mb, proposal=prop, request_digest="req-orig")
+        self.assertTrue(dec1.accepted)
+
+        p2 = self.wal.active_policy()
+        mb2 = self.mask.normalize_with_moments(batch_id="b-tamper", items=items, policy=p2)
+        prop2 = self.rank.propose_from_masked_batch(mb2, p2)
+        dec2 = self.gate.verify_and_commit(masked_batch=mb2, proposal=prop2, request_digest="req-different")
+        self.assertFalse(dec2.accepted)
+        self.assertEqual(dec2.status, "REJECTED_IDEMPOTENCY_CONFLICT")
+        self.assertEqual(self.wal.summary_counts()["commits"], 1)
+
+    def test_rollback_withdraws_quarantine_alarms(self) -> None:
+        p1 = self.wal.active_policy()
+        items = (
+            _shard_items("shard-cav", suction=0.35, pressure=220.0, base_req=1)
+            + _shard_items("shard-norm", suction=0.96, pressure=210.0, base_req=2)
+        )
+        mb = self.mask.normalize_with_moments(batch_id="b-alarm", items=items, policy=p1)
+        prop = self.rank.propose_from_masked_batch(mb, p1)
+        dec = self.gate.verify_and_commit(masked_batch=mb, proposal=prop, request_digest="req-alarm")
+        self.assertTrue(dec.accepted)
+        self.assertEqual(dec.quarantined_shards, ("shard-cav",))
+
+        rb = self.gate.retract_and_rollback(target_revision=1, reason="policy_rollback")
+        self.assertIn("b-alarm", rb.frozen_batches)
+        self.assertIn("b-alarm", rb.withdrawn_alarm_batches)
+        events = self.wal.list_audit_events(limit=20)
+        self.assertTrue(any(e.event_type == "ALARM_WITHDRAWN" and e.batch_id == "b-alarm" for e in events))
+
 
 if __name__ == "__main__":
     unittest.main()
