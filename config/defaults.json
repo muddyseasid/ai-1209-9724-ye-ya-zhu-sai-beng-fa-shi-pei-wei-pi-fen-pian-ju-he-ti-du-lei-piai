@@ -1,0 +1,13 @@
+{
+  "policy_version": "pv-2026.11-r1",
+  "base_lr": 0.08,
+  "decay_rate": 0.96,
+  "clip_norm": 2.5,
+  "l2_reg": 0.001,
+  "cavitation_bar_floor": 0.72,
+  "cavitation_quarantine_ratio": 0.35,
+  "long_tail_pressure_bar": 315.0,
+  "min_scale_floor": 0.0001,
+  "late_grace_ms": 5000,
+  "initial_weights": [0.42, -0.18, 0.35, 0.24, -0.12, 0.28]
+}
